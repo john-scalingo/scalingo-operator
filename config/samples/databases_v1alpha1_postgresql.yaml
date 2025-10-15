@@ -6,4 +6,19 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: postgresql-sample
 spec:
-  # TODO(user): Add fields here
+  authSecret:
+    name: scalingo
+  connInfoSecretTarget:
+    name: postgresql-conn-info
+
+  name: john-test-kube-operator
+  plan: postgresql-starter-1024
+  version: 16
+
+
+
+# POST /databases => {DB_ID}
+
+# POST /databases/DB_ID/networking => 202
+# GET  /databases/DB_ID/networking => {ownerID, netID}
+# PUT /databases/DB_ID/networking {net_peering_id} => 200
