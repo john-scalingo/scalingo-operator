@@ -43,6 +43,8 @@ const (
 	provisioningCondition = "Provisioning"
 
 	pgFinalizerName = "databases.scalingo.com/PGFinalizer"
+
+	pgAddonProviderID = "postgresql-ng"
 )
 
 // PostgreSQLReconciler reconciles a PostgreSQL object
@@ -115,6 +117,7 @@ func (r *PostgreSQLReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("delete resources: %w", err)
 		}
+		log.Info("PostgreSQL resource deletion complete")
 		return ctrl.Result{}, nil
 	}
 
@@ -144,7 +147,7 @@ func (r *PostgreSQLReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-func (r *PostgreSQLReconciler) getScalingoClient(ctx context.Context, pg v1alpha1.PostgreSQL, namespace string) (scalingo.API, error) {
+func (r *PostgreSQLReconciler) getScalingoClient(ctx context.Context, pg v1alpha1.PostgreSQL, namespace string) (*scalingo.Client, error) {
 	authSecret := &corev1.Secret{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: pg.Spec.AuthSecret.Name}, authSecret)
 	if err != nil {
@@ -166,21 +169,6 @@ func (r *PostgreSQLReconciler) getScalingoClient(ctx context.Context, pg v1alpha
 	}
 
 	return client, nil
-}
-
-func (r *PostgreSQLReconciler) getAddonProviderID(ctx context.Context, client scalingo.API, name string) (string, error) {
-	addons, err := client.AddonProvidersList(ctx)
-	if err != nil {
-		return "", fmt.Errorf("list addon providers: %w", err)
-	}
-
-	for _, addon := range addons {
-		if strings.EqualFold(addon.Name, name) || strings.EqualFold(addon.ID, name) {
-			return addon.ID, nil
-		}
-	}
-
-	return "", fmt.Errorf("addon provider not found: %s", name)
 }
 
 func (r *PostgreSQLReconciler) getDatabaseURL(ctx context.Context, client scalingo.API, appID string) (string, error) {
@@ -213,14 +201,16 @@ func (r *PostgreSQLReconciler) getPlanID(ctx context.Context, client scalingo.AP
 
 }
 
-func (r *PostgreSQLReconciler) deleteResources(ctx context.Context, scalingoClient scalingo.API, postgresql *v1alpha1.PostgreSQL) error {
-	err := scalingoClient.AppsDestroy(ctx, postgresql.Status.ScalingoAppID, postgresql.Spec.Name)
-	if err != nil {
-		return fmt.Errorf("destroy scalingo app: %w", err)
+func (r *PostgreSQLReconciler) deleteResources(ctx context.Context, scalingoClient *scalingo.Client, postgresql *v1alpha1.PostgreSQL) error {
+	if postgresql.Status.ScalingoAppID != "" {
+		err := scalingoClient.Preview().DatabaseDestroy(ctx, postgresql.Status.ScalingoAppID)
+		if err != nil {
+			return fmt.Errorf("destroy scalingo app: %w", err)
+		}
 	}
 
 	controllerutil.RemoveFinalizer(postgresql, pgFinalizerName)
-	err = r.Update(ctx, postgresql)
+	err := r.Update(ctx, postgresql)
 	if err != nil {
 		return fmt.Errorf("remove finalizer: %w", err)
 	}
@@ -228,15 +218,8 @@ func (r *PostgreSQLReconciler) deleteResources(ctx context.Context, scalingoClie
 	return nil
 }
 
-func (r *PostgreSQLReconciler) provisionResources(ctx context.Context, scalingoClient scalingo.API, postgresql *v1alpha1.PostgreSQL) (*ctrl.Result, error) {
+func (r *PostgreSQLReconciler) provisionResources(ctx context.Context, scalingoClient *scalingo.Client, postgresql *v1alpha1.PostgreSQL) (*ctrl.Result, error) {
 	if postgresql.Status.ScalingoAppID == "" {
-		err := r.provisionApp(ctx, scalingoClient, postgresql)
-		if err != nil {
-			return nil, fmt.Errorf("provision app: %w", err)
-		}
-	}
-
-	if postgresql.Status.ScalingoDatabaseID == "" {
 		err := r.provisionDatabase(ctx, scalingoClient, postgresql)
 		if err != nil {
 			return nil, fmt.Errorf("provision database: %w", err)
@@ -261,55 +244,27 @@ func (r *PostgreSQLReconciler) provisionResources(ctx context.Context, scalingoC
 	return nil, nil
 }
 
-func (r *PostgreSQLReconciler) provisionApp(ctx context.Context, scalingoClient scalingo.API, postgresql *v1alpha1.PostgreSQL) error {
+func (r *PostgreSQLReconciler) provisionDatabase(ctx context.Context, scalingoClient *scalingo.Client, postgresql *v1alpha1.PostgreSQL) error {
 	log := logf.FromContext(ctx)
-	appsOpts := scalingo.AppsCreateOpts{
-		Name: postgresql.Spec.Name,
-	}
-	if postgresql.Spec.ProjectID != "" {
-		appsOpts.ProjectID = postgresql.Spec.ProjectID
-	}
 
-	app, err := scalingoClient.AppsCreate(ctx, appsOpts)
-	if err != nil {
-		return fmt.Errorf("create scalingo app: %w", err)
-	}
-	log.Info("Scalingo app created", "appID", app.ID)
-	postgresql.Status.ScalingoAppID = app.ID
-	err = r.Status().Update(ctx, postgresql)
-	if err != nil {
-		return fmt.Errorf("update postgresql status with app id: %w", err)
-	}
+	//planID, err := r.getPlanID(ctx, scalingoClient, pgAddonProviderID, postgresql.Spec.Plan)
+	//if err != nil {
+	//	return fmt.Errorf("get postgresql plan id: %w", err)
+	//}
 
-	return nil
-}
-
-func (r *PostgreSQLReconciler) provisionDatabase(ctx context.Context, scalingoClient scalingo.API, postgresql *v1alpha1.PostgreSQL) error {
-	log := logf.FromContext(ctx)
-	log.Info("Provisioning PostgreSQL addon on Scalingo")
-	addonProviderID, err := r.getAddonProviderID(ctx, scalingoClient, "postgresql")
-	if err != nil {
-		return fmt.Errorf("get postgresql addon provider id: %w", err)
-	}
-
-	planID, err := r.getPlanID(ctx, scalingoClient, addonProviderID, postgresql.Spec.Plan)
-	if err != nil {
-		return fmt.Errorf("get postgresql plan id: %w", err)
-	}
-
-	log.Info("Found PostgreSQL addon provider", "addonProviderID", addonProviderID)
-
-	addonOpts := scalingo.AddonProvisionParams{
-		PlanID:          planID,
-		AddonProviderID: addonProviderID,
-	}
-	log.Info("Provisioning PostgreSQL addon", "addonOpts", addonOpts)
-
-	addon, err := scalingoClient.AddonProvision(ctx, postgresql.Status.ScalingoAppID, addonOpts)
+	log.Info("Creating PostgreSQL database on Scalingo")
+	db, err := scalingoClient.Preview().DatabaseCreate(ctx, scalingo.DatabaseCreateParams{
+		AddonProviderID: pgAddonProviderID,
+		PlanID:          postgresql.Spec.Plan,
+		Name:            postgresql.Spec.Name,
+		ProjectID:       postgresql.Spec.ProjectID,
+	})
 	if err != nil {
 		return fmt.Errorf("provision postgresql addon: %w", err)
 	}
-	postgresql.Status.ScalingoDatabaseID = addon.Addon.ID
+
+	postgresql.Status.ScalingoAppID = db.App.ID
+	postgresql.Status.ScalingoDatabaseID = db.Addon.ID
 	err = r.Status().Update(ctx, postgresql)
 	if err != nil {
 		return fmt.Errorf("update postgresql status with database id: %w", err)

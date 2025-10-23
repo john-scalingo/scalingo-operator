@@ -12,8 +12,7 @@ spec:
     name: postgresql-conn-info
 
   name: john-test-kube-operator
-  plan: postgresql-starter-1024
-  version: 16
+  plan: postgresql-ng-enterprise-4096
 
 
 
