@@ -1,6 +1,6 @@
 module github.com/Scalingo/scalingo-operator
 
-go 1.24.5
+go 1.24.0
 
 require (
 	github.com/Scalingo/go-scalingo/v8 v8.7.0
